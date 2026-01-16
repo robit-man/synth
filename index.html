@@ -1,0 +1,2044 @@
+<!--
+sfx_spline_synth.html
+One-page SFX synth + draggable spline editors (waveform, amp envelope, filter envelope)
+Web Audio API only. No external deps.
+
+USAGE (quick):
+1) Save this file as: sfx_spline_synth.html
+2) Open in a modern browser (Chrome/Edge/Firefox).
+3) Click "Enable Audio", then "Play".
+4) Edit splines by dragging points. Double-click to add a point. Right-click a point to delete.
+5) Export JSON / Import JSON to reproduce exact sounds.
+
+CLEAN API SURFACE (window.SFXSynth):
+- SFXSynth.init({ audioContext? }) -> { ctx, play(), stop(), loadConfig(cfg), exportConfig(), randomize(), validate(cfg) }
+- SFXSynth.play(cfg?, when?)  // one-shot play
+- SFXSynth.stop()
+- SFXSynth.loadConfig(cfg)
+- SFXSynth.exportConfig()
+- SFXSynth.validate(cfg) -> { ok, errors[] }
+
+JSON SCHEMA (high level):
+{
+  "version": 1,
+  "meta": { "name": "…", "created": "ISO-8601" },
+  "engine": { "duration": 1.25, "baseHz": 220, "masterGain": 0.9 },
+  "layers": {
+    "tone": { "gain": 0.9, "detuneCents": 0, "waveform": { "points":[{x,y}…], "samples":2048 } },
+    "sub":  { "gain": 0.25, "octave": -1 },
+    "noise":{ "gain": 0.15, "color":"white", "hpHz": 50, "lpHz": 14000 }
+  },
+  "envelopes": {
+    "amp":    { "points":[{x,y}…], "curveSamples":256 },
+    "filter": { "points":[{x,y}…], "curveSamples":256 }
+  },
+  "filter": { "type":"lowpass", "minHz": 80, "maxHz": 12000, "Q": 0.9 },
+  "mod": {
+    "lfo1": { "shape":"sine", "rateHz": 6.0, "depth": { "pitch": 0.010, "filter": 0.20, "amp": 0.05 } },
+    "lfo2": { "shape":"triangle","rateHz": 1.2, "depth": { "pitch": 0.000, "filter": 0.05, "amp": 0.00 } },
+    "lfo3": { "shape":"sine", "rateHz": 12.0,"depth": { "lfo1Rate": 2.5 } }
+  }
+}
+
+NOTES:
+- “Three layers of modulation” = LFO1, LFO2, LFO3.
+- LFO3 modulates LFO1 rate (nested modulation layer) for richer motion.
+- “Filters/envelopes” are driven by draggable splines and scheduled via setValueCurveAtTime().
+- Waveform is a looped single-cycle AudioBuffer sourced from the waveform spline.
+
+-->
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Spline SFX Synth (One Page)</title>
+  <style>
+    :root{
+      --bg:#0b0f14; --panel:#101724; --panel2:#0e1520; --text:#d8e1ee; --muted:#8ea0b8;
+      --line:#243247; --line2:#1c2738; --accent:#7fd3ff; --accent2:#9bffb5; --warn:#ffcc66;
+      --shadow: 0 10px 30px rgba(0,0,0,.35);
+      --radius:14px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      --sans: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Apple Color Emoji","Segoe UI Emoji";
+    }
+    *{ box-sizing:border-box; }
+    body{
+      margin:0; font-family:var(--sans); background:radial-gradient(1200px 800px at 15% 10%, #152038 0%, var(--bg) 55%);
+      color:var(--text);
+    }
+    header{
+      padding:18px 18px 8px;
+      display:flex; gap:12px; align-items:flex-end; justify-content:space-between;
+      position:sticky; top:0; background:linear-gradient(to bottom, rgba(11,15,20,.92), rgba(11,15,20,.35));
+      backdrop-filter: blur(10px); z-index:5; border-bottom:1px solid rgba(36,50,71,.35);
+    }
+    .title{
+      display:flex; flex-direction:column; gap:4px;
+    }
+    .title h1{ font-size:16px; letter-spacing:.4px; margin:0; font-weight:650; }
+    .title .sub{ font-size:12px; color:var(--muted); }
+    .topBtns{ display:flex; gap:10px; flex-wrap:wrap; justify-content:flex-end; }
+    button{
+      border:1px solid rgba(127,211,255,.25);
+      background:linear-gradient(to bottom, rgba(127,211,255,.18), rgba(127,211,255,.08));
+      color:var(--text);
+      padding:9px 12px;
+      border-radius:12px;
+      cursor:pointer;
+      box-shadow: var(--shadow);
+      font-weight:600;
+      font-size:12px;
+    }
+    button.secondary{
+      border:1px solid rgba(155,255,181,.22);
+      background:linear-gradient(to bottom, rgba(155,255,181,.14), rgba(155,255,181,.06));
+    }
+    button.warn{
+      border:1px solid rgba(255,204,102,.25);
+      background:linear-gradient(to bottom, rgba(255,204,102,.14), rgba(255,204,102,.06));
+    }
+    button:disabled{ opacity:.45; cursor:not-allowed; box-shadow:none; }
+    main{
+      padding:14px 18px 24px;
+      display:grid;
+      grid-template-columns: 420px 1fr;
+      gap:14px;
+    }
+    .panel{
+      background: linear-gradient(to bottom, rgba(16,23,36,.95), rgba(14,21,32,.86));
+      border:1px solid rgba(36,50,71,.55);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      overflow:hidden;
+    }
+    .panelHeader{
+      padding:12px 14px;
+      border-bottom:1px solid rgba(36,50,71,.55);
+      display:flex;
+      align-items:center;
+      justify-content:space-between;
+      gap:10px;
+    }
+    .panelHeader h2{
+      margin:0; font-size:13px; letter-spacing:.3px;
+    }
+    .panelHeader .hint{ color:var(--muted); font-size:11px; }
+    .panelBody{ padding:12px 14px; }
+    .grid{
+      display:grid;
+      grid-template-columns: 1fr 1fr;
+      gap:10px;
+    }
+    .row{ display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+    label{
+      display:flex;
+      flex-direction:column;
+      gap:6px;
+      font-size:11px;
+      color:var(--muted);
+      width:100%;
+    }
+    input[type="range"]{ width:100%; }
+    input[type="number"], input[type="text"], select{
+      width:100%;
+      background: rgba(9,13,19,.45);
+      border: 1px solid rgba(36,50,71,.65);
+      color: var(--text);
+      border-radius:12px;
+      padding:9px 10px;
+      font-size:12px;
+      outline:none;
+    }
+    .kpi{
+      display:flex; gap:10px; flex-wrap:wrap;
+    }
+    .chip{
+      background: rgba(9,13,19,.35);
+      border:1px solid rgba(36,50,71,.55);
+      border-radius:999px;
+      padding:7px 10px;
+      font-size:11px;
+      color: var(--muted);
+      display:flex; gap:8px; align-items:center;
+    }
+    .dot{
+      width:8px; height:8px; border-radius:999px; background: var(--warn);
+      box-shadow: 0 0 0 2px rgba(255,204,102,.12);
+    }
+    .dot.ok{ background: var(--accent2); box-shadow: 0 0 0 2px rgba(155,255,181,.12); }
+    .dot.off{ background: #51627a; box-shadow:none; }
+    .mono{ font-family: var(--mono); }
+    textarea{
+      width:100%;
+      min-height: 240px;
+      background: rgba(9,13,19,.55);
+      border:1px solid rgba(36,50,71,.65);
+      color: var(--text);
+      border-radius:12px;
+      padding:10px;
+      font-size:11px;
+      line-height:1.35;
+      font-family: var(--mono);
+      outline:none;
+      resize:vertical;
+    }
+    .editCol{
+      display:flex; flex-direction:column; gap:14px;
+    }
+    .editorWrap{
+      display:flex; flex-direction:column; gap:8px;
+    }
+    .editorTitle{
+      display:flex; align-items:flex-end; justify-content:space-between; gap:10px;
+      padding:10px 12px;
+      border-bottom:1px solid rgba(36,50,71,.55);
+    }
+    .editorTitle .name{ font-size:12px; font-weight:650; }
+    .editorTitle .tips{ font-size:11px; color:var(--muted); }
+    canvas{
+      width:100%; height:220px;
+      display:block;
+      background: radial-gradient(900px 220px at 10% 20%, rgba(127,211,255,.08), rgba(0,0,0,0));
+    }
+    .smallCanvas canvas{ height:200px; }
+    .split{
+      display:grid;
+      grid-template-columns: 1fr 1fr;
+      gap:14px;
+    }
+    details{
+      margin-top:10px;
+      background: rgba(9,13,19,.25);
+      border:1px solid rgba(36,50,71,.45);
+      border-radius: 12px;
+      padding:10px 12px;
+    }
+    summary{ cursor:pointer; color:var(--text); font-weight:650; font-size:12px; }
+    .doc{
+      margin-top:10px; color:var(--muted); font-size:12px; line-height:1.45;
+    }
+    .doc code{ font-family: var(--mono); color: var(--text); }
+    .doc .callout{
+      border-left:3px solid rgba(127,211,255,.35);
+      padding-left:10px; margin:10px 0;
+    }
+    .footerNote{
+      margin-top:10px; font-size:11px; color:var(--muted);
+    }
+    .fileRow{ display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+    input[type="file"]{
+      background: rgba(9,13,19,.35);
+      border:1px solid rgba(36,50,71,.55);
+      border-radius:12px;
+      padding:8px 10px;
+      color:var(--muted);
+      width:100%;
+    }
+    .dangerText{ color: var(--warn); }
+    @media (max-width: 980px){
+      main{ grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="title">
+      <h1>One-Page Spline SFX Synth</h1>
+      <div class="sub">Draggable splines for waveform + amp envelope + filter envelope • Exportable JSON • 3 LFO modulation layers</div>
+    </div>
+    <div class="topBtns">
+      <button id="btnEnable">Enable Audio</button>
+      <button class="secondary" id="btnPlay" disabled>Play</button>
+      <button class="secondary" id="btnStop" disabled>Stop</button>
+      <button class="warn" id="btnRandom">Randomize</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- LEFT: Controls + JSON -->
+    <section class="panel">
+      <div class="panelHeader">
+        <h2>Controls</h2>
+        <div class="hint">Everything auto-writes to JSON</div>
+      </div>
+      <div class="panelBody">
+        <div class="kpi" style="margin-bottom:10px">
+          <div class="chip"><span class="dot off" id="dotAudio"></span><span>Audio</span><span class="mono" id="audioState">locked</span></div>
+          <div class="chip"><span class="dot off" id="dotCfg"></span><span>Config</span><span class="mono" id="cfgState">ok</span></div>
+          <div class="chip"><span class="dot off" id="dotVoice"></span><span>Voice</span><span class="mono" id="voiceState">idle</span></div>
+        </div>
+
+        <div class="grid">
+          <label>
+            Preset Name
+            <input id="presetName" type="text" placeholder="My SFX" />
+          </label>
+
+          <label>
+            Duration (s)
+            <input id="duration" type="number" step="0.01" min="0.05" max="10" />
+          </label>
+
+          <label>
+            Base Pitch (Hz)
+            <input id="baseHz" type="number" step="1" min="20" max="4000" />
+          </label>
+
+          <label>
+            Master Gain
+            <input id="masterGain" type="range" min="0" max="1" step="0.001" />
+          </label>
+        </div>
+
+        <div style="height:12px"></div>
+
+        <div class="panel" style="border-radius:12px">
+          <div class="panelHeader">
+            <h2>Layers</h2>
+            <div class="hint">Tone + Sub + Noise</div>
+          </div>
+          <div class="panelBody">
+            <div class="grid">
+              <label>
+                Tone Gain
+                <input id="toneGain" type="range" min="0" max="1" step="0.001" />
+              </label>
+              <label>
+                Tone Detune (cents)
+                <input id="toneDetune" type="number" step="1" min="-2400" max="2400" />
+              </label>
+              <label>
+                Sub Gain
+                <input id="subGain" type="range" min="0" max="1" step="0.001" />
+              </label>
+              <label>
+                Sub Octave
+                <select id="subOct">
+                  <option value="-3">-3</option>
+                  <option value="-2">-2</option>
+                  <option value="-1">-1</option>
+                  <option value="0">0</option>
+                </select>
+              </label>
+
+              <label>
+                Noise Gain
+                <input id="noiseGain" type="range" min="0" max="1" step="0.001" />
+              </label>
+              <label>
+                Noise Color
+                <select id="noiseColor">
+                  <option value="white">white</option>
+                  <option value="pink">pink-ish</option>
+                  <option value="brown">brown-ish</option>
+                </select>
+              </label>
+              <label>
+                Noise HP (Hz)
+                <input id="noiseHP" type="number" step="1" min="0" max="20000" />
+              </label>
+              <label>
+                Noise LP (Hz)
+                <input id="noiseLP" type="number" step="1" min="20" max="20000" />
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div style="height:12px"></div>
+
+        <div class="panel" style="border-radius:12px">
+          <div class="panelHeader">
+            <h2>Filter</h2>
+            <div class="hint">Cutoff driven by Filter spline</div>
+          </div>
+          <div class="panelBody">
+            <div class="grid">
+              <label>
+                Type
+                <select id="filterType">
+                  <option value="lowpass">lowpass</option>
+                  <option value="highpass">highpass</option>
+                  <option value="bandpass">bandpass</option>
+                  <option value="notch">notch</option>
+                </select>
+              </label>
+              <label>
+                Q (resonance)
+                <input id="filterQ" type="range" min="0.0001" max="24" step="0.0001" />
+              </label>
+              <label>
+                Min Hz
+                <input id="filterMin" type="number" step="1" min="10" max="20000" />
+              </label>
+              <label>
+                Max Hz
+                <input id="filterMax" type="number" step="1" min="10" max="24000" />
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div style="height:12px"></div>
+
+        <div class="panel" style="border-radius:12px">
+          <div class="panelHeader">
+            <h2>Modulation (3 LFO layers)</h2>
+            <div class="hint">LFO3 → LFO1 rate (nested)</div>
+          </div>
+          <div class="panelBody">
+            <div class="split">
+              <div>
+                <div class="row" style="justify-content:space-between">
+                  <div style="font-weight:650; font-size:12px;">LFO1</div>
+                  <div class="hint">main mod</div>
+                </div>
+                <div class="grid">
+                  <label>Shape
+                    <select id="lfo1Shape">
+                      <option value="sine">sine</option>
+                      <option value="triangle">triangle</option>
+                      <option value="square">square</option>
+                      <option value="sawtooth">sawtooth</option>
+                    </select>
+                  </label>
+                  <label>Rate Hz
+                    <input id="lfo1Rate" type="number" step="0.01" min="0.01" max="40" />
+                  </label>
+                  <label>Depth Pitch (ratio)
+                    <input id="lfo1Pitch" type="range" min="0" max="0.08" step="0.0001" />
+                  </label>
+                  <label>Depth Filter (0..1)
+                    <input id="lfo1Filter" type="range" min="0" max="1" step="0.0001" />
+                  </label>
+                  <label>Depth Amp (0..1)
+                    <input id="lfo1Amp" type="range" min="0" max="1" step="0.0001" />
+                  </label>
+                </div>
+              </div>
+
+              <div>
+                <div class="row" style="justify-content:space-between">
+                  <div style="font-weight:650; font-size:12px;">LFO2</div>
+                  <div class="hint">slow drift</div>
+                </div>
+                <div class="grid">
+                  <label>Shape
+                    <select id="lfo2Shape">
+                      <option value="sine">sine</option>
+                      <option value="triangle" selected>triangle</option>
+                      <option value="square">square</option>
+                      <option value="sawtooth">sawtooth</option>
+                    </select>
+                  </label>
+                  <label>Rate Hz
+                    <input id="lfo2Rate" type="number" step="0.01" min="0.01" max="20" />
+                  </label>
+                  <label>Depth Pitch (ratio)
+                    <input id="lfo2Pitch" type="range" min="0" max="0.08" step="0.0001" />
+                  </label>
+                  <label>Depth Filter (0..1)
+                    <input id="lfo2Filter" type="range" min="0" max="1" step="0.0001" />
+                  </label>
+                  <label>Depth Amp (0..1)
+                    <input id="lfo2Amp" type="range" min="0" max="1" step="0.0001" />
+                  </label>
+                </div>
+
+                <div style="height:10px"></div>
+                <div class="row" style="justify-content:space-between">
+                  <div style="font-weight:650; font-size:12px;">LFO3</div>
+                  <div class="hint">nested mod</div>
+                </div>
+                <div class="grid">
+                  <label>Shape
+                    <select id="lfo3Shape">
+                      <option value="sine">sine</option>
+                      <option value="triangle">triangle</option>
+                      <option value="square">square</option>
+                      <option value="sawtooth">sawtooth</option>
+                    </select>
+                  </label>
+                  <label>Rate Hz
+                    <input id="lfo3Rate" type="number" step="0.01" min="0.01" max="60" />
+                  </label>
+                  <label>Depth → LFO1 Rate (Hz)
+                    <input id="lfo3ToLfo1" type="range" min="0" max="20" step="0.01" />
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div style="height:12px"></div>
+
+        <div class="panel" style="border-radius:12px">
+          <div class="panelHeader">
+            <h2>JSON</h2>
+            <div class="hint">Export / Import preset</div>
+          </div>
+          <div class="panelBody">
+            <textarea id="jsonOut" spellcheck="false"></textarea>
+            <div style="height:10px"></div>
+            <div class="row">
+              <button class="secondary" id="btnCopy">Copy JSON</button>
+              <button class="secondary" id="btnDownload">Download JSON</button>
+            </div>
+            <div style="height:10px"></div>
+            <div class="fileRow">
+              <input id="jsonFile" type="file" accept="application/json,.json" />
+              <button class="secondary" id="btnLoadText">Load JSON from Text</button>
+            </div>
+            <div class="footerNote">Tip: you can also drag &amp; drop a .json file anywhere on the page.</div>
+
+            <details>
+              <summary>Documentation / API</summary>
+              <div class="doc">
+                <div class="callout">
+                  <div><b>Editing splines</b></div>
+                  <div>Drag points. Double-click to add a point. Right-click a point to delete it.</div>
+                  <div>Waveform spline is a single-cycle loop; endpoints are linked for seamless looping.</div>
+                </div>
+
+                <div><b>API surface:</b></div>
+                <pre class="mono" style="white-space:pre-wrap; margin:8px 0; color:var(--text);">
+const synth = SFXSynth.init(); // or SFXSynth.init({ audioContext: myCtx })
+
+synth.play();              // plays current UI config
+synth.play(cfgOverride);   // plays a provided/merged config
+synth.stop();              // stops the current voice (if any)
+
+synth.exportConfig();      // returns normalized JSON object
+synth.loadConfig(cfgObj);  // updates UI + internal state
+
+synth.validate(cfgObj);    // { ok, errors[] }</pre>
+
+                <div style="margin-top:10px">
+                  <b>Design notes:</b>
+                  <ul>
+                    <li><code>tone</code> layer = looped single-cycle AudioBuffer from waveform spline.</li>
+                    <li><code>sub</code> layer = sine oscillator (octave control).</li>
+                    <li><code>noise</code> layer = looped noise buffer + HP/LP.</li>
+                    <li>Filter cutoff is scheduled from the filter spline (mapped log-frequency between min/max).</li>
+                    <li>Amp envelope spline drives the output gain curve.</li>
+                    <li>Modulation: LFO1 + LFO2 apply to pitch/filter/amp, and LFO3 modulates LFO1 rate.</li>
+                  </ul>
+                </div>
+
+                <div class="callout">
+                  <b>Extending the schema</b><br/>
+                  Add more envelopes by cloning the spline editor and scheduling additional AudioParams with
+                  <code>setValueCurveAtTime()</code>. Add more layers by mixing extra sources into <code>mixBus</code>.
+                </div>
+
+                <div class="dangerText" style="margin-top:10px">
+                  Browser note: audio starts only after a user gesture. Use “Enable Audio”.
+                </div>
+              </div>
+            </details>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT: Editors -->
+    <section class="editCol">
+      <div class="panel editorWrap">
+        <div class="editorTitle">
+          <div class="name">Waveform (single-cycle)</div>
+          <div class="tips">Double-click add • Right-click delete • Endpoints linked</div>
+        </div>
+        <canvas id="waveCanvas" width="1200" height="420"></canvas>
+      </div>
+
+      <div class="panel editorWrap smallCanvas">
+        <div class="editorTitle">
+          <div class="name">Amp Envelope</div>
+          <div class="tips">x=time (0→1) • y=level (0→1)</div>
+        </div>
+        <canvas id="ampCanvas" width="1200" height="380"></canvas>
+      </div>
+
+      <div class="panel editorWrap smallCanvas">
+        <div class="editorTitle">
+          <div class="name">Filter Envelope</div>
+          <div class="tips">x=time (0→1) • y=cutoff (0→1 → min/max Hz)</div>
+        </div>
+        <canvas id="filtCanvas" width="1200" height="380"></canvas>
+      </div>
+    </section>
+  </main>
+
+  <script type="module">
+    /***********************************************************************
+     * Utilities
+     **********************************************************************/
+    const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+    const lerp  = (a, b, t) => a + (b - a) * t;
+
+    function deepClone(obj){ return JSON.parse(JSON.stringify(obj)); }
+
+    function nowISO(){
+      const d = new Date();
+      return d.toISOString();
+    }
+
+    function prettyJSON(obj){
+      return JSON.stringify(obj, null, 2);
+    }
+
+    function safeParseJSON(text){
+      try { return { ok:true, value: JSON.parse(text) }; }
+      catch (e) { return { ok:false, error: String(e?.message || e) }; }
+    }
+
+    // Log-frequency mapping for filter cutoff
+    function normToHz(y, minHz, maxHz){
+      const lo = Math.max(1e-6, minHz);
+      const hi = Math.max(lo + 1e-6, maxHz);
+      const lnLo = Math.log(lo);
+      const lnHi = Math.log(hi);
+      return Math.exp(lerp(lnLo, lnHi, clamp(y, 0, 1)));
+    }
+
+    function hzToNorm(hz, minHz, maxHz){
+      const lo = Math.max(1e-6, minHz);
+      const hi = Math.max(lo + 1e-6, maxHz);
+      const lnLo = Math.log(lo);
+      const lnHi = Math.log(hi);
+      const lnHz = Math.log(clamp(hz, lo, hi));
+      return clamp((lnHz - lnLo) / (lnHi - lnLo), 0, 1);
+    }
+
+    function genNoiseBuffer(ctx, seconds, color="white"){
+      const sr = ctx.sampleRate;
+      const len = Math.max(1, Math.floor(seconds * sr));
+      const buf = ctx.createBuffer(1, len, sr);
+      const data = buf.getChannelData(0);
+
+      // white noise
+      for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1);
+
+      if (color === "pink"){
+        // simple 1-pole-ish smoothing (not perfect pink, but “pink-ish”)
+        let b0=0, b1=0, b2=0, b3=0, b4=0, b5=0, b6=0;
+        for (let i=0;i<len;i++){
+          const w = data[i];
+          b0 = 0.99886*b0 + w*0.0555179;
+          b1 = 0.99332*b1 + w*0.0750759;
+          b2 = 0.96900*b2 + w*0.1538520;
+          b3 = 0.86650*b3 + w*0.3104856;
+          b4 = 0.55000*b4 + w*0.5329522;
+          b5 = -0.7616*b5 - w*0.0168980;
+          const out = b0 + b1 + b2 + b3 + b4 + b5 + b6 + w*0.5362;
+          b6 = w*0.115926;
+          data[i] = out * 0.11;
+        }
+      } else if (color === "brown"){
+        // integrate white noise (brown-ish)
+        let last = 0;
+        for (let i=0;i<len;i++){
+          last = (last + data[i]*0.02);
+          data[i] = clamp(last, -1, 1);
+        }
+      }
+      return buf;
+    }
+
+    /***********************************************************************
+     * Spline Editor (Catmull-Rom)
+     * - points: [{x:0..1, y:...}] sorted by x
+     * - supports add/delete/drag
+     **********************************************************************/
+    class SplineEditor {
+      /**
+       * @param {HTMLCanvasElement} canvas
+       * @param {object} opts
+       * opts: {
+       *   yMin, yMax, yClampMin, yClampMax,
+       *   gridYTicks, gridXTicks,
+       *   linkEndpointsY: boolean,  // for seamless waveform (y0==yLast)
+       *   lockEdgeX: boolean,       // keep first at x=0 and last at x=1
+       *   pointRadius: number,
+       *   onChange: function(points)
+       * }
+       */
+      constructor(canvas, opts){
+        this.canvas = canvas;
+        this.ctx = canvas.getContext("2d");
+        this.dpr = Math.max(1, Math.floor(window.devicePixelRatio || 1));
+        this.opts = Object.assign({
+          yMin: 0, yMax: 1,
+          yClampMin: null, yClampMax: null,
+          gridYTicks: 4, gridXTicks: 8,
+          linkEndpointsY: false,
+          lockEdgeX: true,
+          pointRadius: 7,
+          onChange: ()=>{}
+        }, opts || {});
+        this.points = [];
+        this.dragIndex = -1;
+        this.hoverIndex = -1;
+        this.pointerDown = false;
+        this._resizeToCSS();
+        this._bind();
+      }
+
+      _resizeToCSS(){
+        // Canvas is already sized in attributes for crispness; but ensure DPR scaling if user changes.
+        // Here: if width/height attributes exist, trust them (already high-res).
+        // Still handle CSS resize: keep internal width/height as attributes.
+        // For simplicity, we keep provided attributes and draw based on them.
+      }
+
+      setPoints(points){
+        // sanitize + sort
+        this.points = (points || []).map(p => ({
+          x: clamp(+p.x, 0, 1),
+          y: +p.y
+        })).sort((a,b)=>a.x-b.x);
+
+        if (this.opts.lockEdgeX && this.points.length >= 2){
+          this.points[0].x = 0;
+          this.points[this.points.length-1].x = 1;
+        }
+        if (this.opts.linkEndpointsY && this.points.length >= 2){
+          this.points[this.points.length-1].y = this.points[0].y;
+        }
+        this._clampYAll();
+        this.draw();
+      }
+
+      getPoints(){
+        return this.points.map(p => ({x:p.x, y:p.y}));
+      }
+
+      _clampYAll(){
+        const { yClampMin, yClampMax } = this.opts;
+        if (yClampMin == null && yClampMax == null) return;
+        for (const p of this.points){
+          if (yClampMin != null) p.y = Math.max(yClampMin, p.y);
+          if (yClampMax != null) p.y = Math.min(yClampMax, p.y);
+        }
+      }
+
+      _bind(){
+        const c = this.canvas;
+
+        const getLocal = (e) => {
+          const r = c.getBoundingClientRect();
+          const x = (e.clientX - r.left) / r.width;
+          const y = (e.clientY - r.top) / r.height;
+          return { x: clamp(x, 0, 1), y: clamp(y, 0, 1) };
+        };
+
+        const findPoint = (nx, ny) => {
+          const W = c.width, H = c.height;
+          const px = nx * W, py = ny * H;
+          const R = this.opts.pointRadius * 1.35;
+          let best = -1;
+          let bestD = Infinity;
+          for (let i=0;i<this.points.length;i++){
+            const p = this.points[i];
+            const sx = p.x * W;
+            const sy = this._yToCanvas(p.y) * H;
+            const dx = sx - px;
+            const dy = sy - py;
+            const d = Math.sqrt(dx*dx + dy*dy);
+            if (d < R && d < bestD){ best = i; bestD = d; }
+          }
+          return best;
+        };
+
+        c.addEventListener("pointerdown", (e)=>{
+          c.setPointerCapture(e.pointerId);
+          const {x,y} = getLocal(e);
+          const idx = findPoint(x,y);
+          this.pointerDown = true;
+          this.dragIndex = idx;
+          this._updateHover(x,y);
+
+          if (idx === -1){
+            // click empty: if near curve, do nothing; keep simple.
+          }
+          this.draw();
+        });
+
+        c.addEventListener("pointermove", (e)=>{
+          const {x,y} = getLocal(e);
+          this._updateHover(x,y);
+          if (this.pointerDown && this.dragIndex !== -1){
+            this._dragPoint(this.dragIndex, x, y);
+            this.opts.onChange(this.getPoints());
+          }
+          this.draw();
+        });
+
+        c.addEventListener("pointerup", (e)=>{
+          this.pointerDown = false;
+          this.dragIndex = -1;
+          this.draw();
+        });
+
+        c.addEventListener("dblclick", (e)=>{
+          const {x,y} = getLocal(e);
+          this._addPoint(x,y);
+          this.opts.onChange(this.getPoints());
+          this.draw();
+        });
+
+        c.addEventListener("contextmenu", (e)=>{
+          e.preventDefault();
+          const r = c.getBoundingClientRect();
+          const nx = (e.clientX - r.left) / r.width;
+          const ny = (e.clientY - r.top) / r.height;
+          const idx = findPoint(nx, ny);
+          if (idx !== -1){
+            this._deletePoint(idx);
+            this.opts.onChange(this.getPoints());
+            this.draw();
+          }
+        });
+
+        window.addEventListener("resize", ()=> this.draw());
+      }
+
+      _updateHover(nx, ny){
+        // lightweight hover detection
+        const W = this.canvas.width, H = this.canvas.height;
+        const px = nx * W, py = ny * H;
+        const R = this.opts.pointRadius * 1.35;
+        let best = -1;
+        let bestD = Infinity;
+        for (let i=0;i<this.points.length;i++){
+          const p = this.points[i];
+          const sx = p.x * W;
+          const sy = this._yToCanvas(p.y) * H;
+          const dx = sx - px;
+          const dy = sy - py;
+          const d = Math.sqrt(dx*dx + dy*dy);
+          if (d < R && d < bestD){ best = i; bestD = d; }
+        }
+        this.hoverIndex = best;
+      }
+
+      _canvasToY(ny){
+        // ny: 0..1 (top->bottom). Convert to yMin..yMax
+        const t = 1 - ny; // top=1, bottom=0 in value space
+        return lerp(this.opts.yMin, this.opts.yMax, t);
+      }
+
+      _yToCanvas(y){
+        const t = (y - this.opts.yMin) / (this.opts.yMax - this.opts.yMin);
+        return 1 - clamp(t, 0, 1);
+      }
+
+      _dragPoint(idx, nx, ny){
+        const p = this.points[idx];
+
+        // update y first
+        let newY = this._canvasToY(ny);
+
+        // optional clamps for y
+        const { yClampMin, yClampMax } = this.opts;
+        if (yClampMin != null) newY = Math.max(yClampMin, newY);
+        if (yClampMax != null) newY = Math.min(yClampMax, newY);
+
+        // update x with constraints
+        let newX = nx;
+        if (this.opts.lockEdgeX){
+          if (idx === 0) newX = 0;
+          if (idx === this.points.length - 1) newX = 1;
+        }
+        // keep ordering (don’t cross neighbors)
+        const eps = 0.0005;
+        if (idx > 0){
+          newX = Math.max(newX, this.points[idx-1].x + eps);
+        }
+        if (idx < this.points.length - 1){
+          newX = Math.min(newX, this.points[idx+1].x - eps);
+        }
+
+        p.x = clamp(newX, 0, 1);
+        p.y = newY;
+
+        if (this.opts.linkEndpointsY && this.points.length >= 2){
+          // link last y to first y
+          this.points[this.points.length-1].y = this.points[0].y;
+          if (idx === this.points.length-1){
+            this.points[0].y = this.points[this.points.length-1].y;
+          }
+        }
+      }
+
+      _addPoint(nx, ny){
+        const y = this._canvasToY(ny);
+        const p = { x: nx, y };
+        // insert sorted by x
+        this.points.push(p);
+        this.points.sort((a,b)=>a.x-b.x);
+
+        if (this.opts.lockEdgeX && this.points.length >= 2){
+          this.points[0].x = 0;
+          this.points[this.points.length-1].x = 1;
+        }
+        if (this.opts.linkEndpointsY && this.points.length >= 2){
+          // force last to x=1, and y to match first for seamless
+          this.points[this.points.length-1].x = 1;
+          this.points[0].x = 0;
+          this.points[this.points.length-1].y = this.points[0].y;
+        }
+        this._clampYAll();
+      }
+
+      _deletePoint(idx){
+        // keep at least 2 points
+        if (this.points.length <= 2) return;
+
+        // don’t delete edges when locked
+        if (this.opts.lockEdgeX && (idx === 0 || idx === this.points.length-1)) return;
+
+        this.points.splice(idx, 1);
+
+        if (this.opts.lockEdgeX && this.points.length >= 2){
+          this.points[0].x = 0;
+          this.points[this.points.length-1].x = 1;
+        }
+        if (this.opts.linkEndpointsY && this.points.length >= 2){
+          this.points[this.points.length-1].y = this.points[0].y;
+        }
+      }
+
+      /**
+       * Sample the spline into an array of {x,y} at N uniform x positions.
+       * Uses Catmull-Rom interpolation (centripetal-ish simplified).
+       */
+      sample(N){
+        const pts = this.points.slice().sort((a,b)=>a.x-b.x);
+        if (pts.length < 2){
+          return Array.from({length:N}, (_,i)=>({x:i/(N-1), y:0}));
+        }
+
+        // For x->y: find segment for each x and interpolate y using Catmull-Rom on y, but parameterize by x.
+        // We'll do piecewise: locate p1,p2 around x; derive local t; use y0,y1,y2,y3.
+        const out = [];
+        for (let i=0;i<N;i++){
+          const x = i/(N-1);
+
+          // find rightmost point <= x
+          let j = 0;
+          while (j < pts.length-2 && pts[j+1].x < x) j++;
+
+          const p1 = pts[j];
+          const p2 = pts[j+1];
+
+          const p0 = pts[Math.max(0, j-1)];
+          const p3 = pts[Math.min(pts.length-1, j+2)];
+
+          const denom = Math.max(1e-9, (p2.x - p1.x));
+          const t = clamp((x - p1.x) / denom, 0, 1);
+
+          // Catmull-Rom on y (uniform). Works well for interactive splines.
+          const y = this._catmullRom(p0.y, p1.y, p2.y, p3.y, t);
+
+          // optional clamps for y
+          let yy = y;
+          const { yClampMin, yClampMax } = this.opts;
+          if (yClampMin != null) yy = Math.max(yClampMin, yy);
+          if (yClampMax != null) yy = Math.min(yClampMax, yy);
+
+          out.push({x, y:yy});
+        }
+        return out;
+      }
+
+      _catmullRom(y0,y1,y2,y3,t){
+        // Standard Catmull-Rom spline
+        const t2 = t*t;
+        const t3 = t2*t;
+        return 0.5 * (
+          (2*y1) +
+          (-y0 + y2) * t +
+          (2*y0 - 5*y1 + 4*y2 - y3) * t2 +
+          (-y0 + 3*y1 - 3*y2 + y3) * t3
+        );
+      }
+
+      draw(){
+        const ctx = this.ctx;
+        const W = this.canvas.width;
+        const H = this.canvas.height;
+        ctx.clearRect(0,0,W,H);
+
+        // background grid
+        ctx.save();
+        ctx.globalAlpha = 0.9;
+
+        // outer border
+        ctx.strokeStyle = "rgba(36,50,71,.65)";
+        ctx.lineWidth = 2;
+        ctx.strokeRect(1,1,W-2,H-2);
+
+        // grid lines
+        ctx.strokeStyle = "rgba(36,50,71,.35)";
+        ctx.lineWidth = 1;
+
+        const gx = this.opts.gridXTicks;
+        const gy = this.opts.gridYTicks;
+
+        for (let i=1;i<gx;i++){
+          const x = (i/gx)*W;
+          ctx.beginPath();
+          ctx.moveTo(x, 0);
+          ctx.lineTo(x, H);
+          ctx.stroke();
+        }
+        for (let i=1;i<gy;i++){
+          const y = (i/gy)*H;
+          ctx.beginPath();
+          ctx.moveTo(0, y);
+          ctx.lineTo(W, y);
+          ctx.stroke();
+        }
+        ctx.restore();
+
+        // draw curve
+        const samples = this.sample(800);
+        ctx.save();
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = "rgba(127,211,255,.9)";
+        ctx.beginPath();
+        for (let i=0;i<samples.length;i++){
+          const s = samples[i];
+          const x = s.x * W;
+          const y = this._yToCanvas(s.y) * H;
+          if (i === 0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+        }
+        ctx.stroke();
+
+        // subtle glow
+        ctx.globalAlpha = 0.25;
+        ctx.lineWidth = 10;
+        ctx.stroke();
+        ctx.restore();
+
+        // points
+        for (let i=0;i<this.points.length;i++){
+          const p = this.points[i];
+          const x = p.x * W;
+          const y = this._yToCanvas(p.y) * H;
+
+          const isHover = (i === this.hoverIndex);
+          const isEdge = (this.opts.lockEdgeX && (i===0 || i===this.points.length-1));
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(x,y, this.opts.pointRadius + (isHover? 1.5 : 0), 0, Math.PI*2);
+          ctx.fillStyle = isEdge ? "rgba(155,255,181,.90)" : "rgba(127,211,255,.95)";
+          ctx.fill();
+
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = isHover ? "rgba(255,204,102,.95)" : "rgba(9,13,19,.75)";
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+    }
+
+    /***********************************************************************
+     * Default config
+     **********************************************************************/
+    const DEFAULT_CONFIG = {
+      version: 1,
+      meta: { name: "SplineSFX", created: nowISO() },
+      engine: { duration: 1.25, baseHz: 220, masterGain: 0.90 },
+      layers: {
+        tone: {
+          gain: 0.90,
+          detuneCents: 0,
+          waveform: {
+            samples: 2048,
+            points: [
+              {x:0.00, y: 0.00},
+              {x:0.18, y: 0.85},
+              {x:0.42, y: -0.75},
+              {x:0.66, y: 0.60},
+              {x:0.86, y: -0.40},
+              {x:1.00, y: 0.00}
+            ]
+          }
+        },
+        sub: { gain: 0.25, octave: -1 },
+        noise: { gain: 0.15, color: "white", hpHz: 50, lpHz: 14000 }
+      },
+      envelopes: {
+        amp: {
+          curveSamples: 256,
+          points: [
+            {x:0.00, y:0.00},
+            {x:0.03, y:1.00},
+            {x:0.22, y:0.55},
+            {x:0.65, y:0.25},
+            {x:1.00, y:0.00}
+          ]
+        },
+        filter: {
+          curveSamples: 256,
+          points: [
+            {x:0.00, y:0.15},
+            {x:0.10, y:1.00},
+            {x:0.45, y:0.35},
+            {x:1.00, y:0.20}
+          ]
+        }
+      },
+      filter: { type: "lowpass", minHz: 80, maxHz: 12000, Q: 0.9 },
+      mod: {
+        lfo1: { shape: "sine", rateHz: 6.0, depth: { pitch: 0.010, filter: 0.20, amp: 0.05 } },
+        lfo2: { shape: "triangle", rateHz: 1.2, depth: { pitch: 0.000, filter: 0.05, amp: 0.00 } },
+        lfo3: { shape: "sine", rateHz: 12.0, depth: { lfo1Rate: 2.5 } }
+      }
+    };
+
+    /***********************************************************************
+     * Engine / Synth (Clean API)
+     **********************************************************************/
+    function validateConfig(cfg){
+      const errors = [];
+      const isObj = (x)=>x && typeof x === "object";
+
+      if (!isObj(cfg)) errors.push("Config must be an object.");
+      if (!Number.isFinite(cfg?.engine?.duration) || cfg.engine.duration <= 0) errors.push("engine.duration must be > 0.");
+      if (!Number.isFinite(cfg?.engine?.baseHz) || cfg.engine.baseHz <= 0) errors.push("engine.baseHz must be > 0.");
+      if (!Number.isFinite(cfg?.engine?.masterGain) || cfg.engine.masterGain < 0 || cfg.engine.masterGain > 1) errors.push("engine.masterGain must be 0..1.");
+
+      const wavePts = cfg?.layers?.tone?.waveform?.points;
+      if (!Array.isArray(wavePts) || wavePts.length < 2) errors.push("layers.tone.waveform.points must be an array of >=2 points.");
+
+      const ampPts = cfg?.envelopes?.amp?.points;
+      if (!Array.isArray(ampPts) || ampPts.length < 2) errors.push("envelopes.amp.points must be an array of >=2 points.");
+
+      const filtPts = cfg?.envelopes?.filter?.points;
+      if (!Array.isArray(filtPts) || filtPts.length < 2) errors.push("envelopes.filter.points must be an array of >=2 points.");
+
+      const minHz = cfg?.filter?.minHz, maxHz = cfg?.filter?.maxHz;
+      if (!Number.isFinite(minHz) || !Number.isFinite(maxHz) || minHz <= 0 || maxHz <= 0 || maxHz <= minHz) errors.push("filter.minHz and filter.maxHz must be valid and maxHz > minHz.");
+
+      return { ok: errors.length === 0, errors };
+    }
+
+    function normalizeConfig(cfgIn){
+      const cfg = deepClone(cfgIn || DEFAULT_CONFIG);
+
+      // ensure required nodes/shape
+      cfg.version = 1;
+      cfg.meta ??= {};
+      cfg.meta.name ??= "SplineSFX";
+      cfg.meta.created ??= nowISO();
+
+      cfg.engine ??= {};
+      cfg.engine.duration = clamp(+cfg.engine.duration || 1.0, 0.05, 30);
+      cfg.engine.baseHz = clamp(+cfg.engine.baseHz || 220, 20, 8000);
+      cfg.engine.masterGain = clamp(+cfg.engine.masterGain ?? 0.9, 0, 1);
+
+      cfg.layers ??= {};
+      cfg.layers.tone ??= {};
+      cfg.layers.tone.gain = clamp(+cfg.layers.tone.gain ?? 0.9, 0, 1);
+      cfg.layers.tone.detuneCents = clamp(+cfg.layers.tone.detuneCents || 0, -4800, 4800);
+      cfg.layers.tone.waveform ??= {};
+      cfg.layers.tone.waveform.samples = clamp(+cfg.layers.tone.waveform.samples || 2048, 256, 8192);
+      cfg.layers.tone.waveform.points ??= deepClone(DEFAULT_CONFIG.layers.tone.waveform.points);
+
+      // waveform: lock x endpoints and link y endpoints
+      cfg.layers.tone.waveform.points = cfg.layers.tone.waveform.points
+        .map(p=>({x:clamp(+p.x,0,1), y:clamp(+p.y,-1,1)}))
+        .sort((a,b)=>a.x-b.x);
+      if (cfg.layers.tone.waveform.points.length >= 2){
+        cfg.layers.tone.waveform.points[0].x = 0;
+        cfg.layers.tone.waveform.points[cfg.layers.tone.waveform.points.length-1].x = 1;
+        cfg.layers.tone.waveform.points[cfg.layers.tone.waveform.points.length-1].y = cfg.layers.tone.waveform.points[0].y;
+      }
+
+      cfg.layers.sub ??= {};
+      cfg.layers.sub.gain = clamp(+cfg.layers.sub.gain ?? 0.2, 0, 1);
+      cfg.layers.sub.octave = Math.round(clamp(+cfg.layers.sub.octave ?? -1, -5, 2));
+
+      cfg.layers.noise ??= {};
+      cfg.layers.noise.gain = clamp(+cfg.layers.noise.gain ?? 0.1, 0, 1);
+      cfg.layers.noise.color = (["white","pink","brown"].includes(cfg.layers.noise.color) ? cfg.layers.noise.color : "white");
+      cfg.layers.noise.hpHz = clamp(+cfg.layers.noise.hpHz ?? 0, 0, 24000);
+      cfg.layers.noise.lpHz = clamp(+cfg.layers.noise.lpHz ?? 16000, 20, 24000);
+      if (cfg.layers.noise.lpHz < cfg.layers.noise.hpHz) cfg.layers.noise.lpHz = cfg.layers.noise.hpHz + 10;
+
+      cfg.envelopes ??= {};
+      cfg.envelopes.amp ??= {};
+      cfg.envelopes.amp.curveSamples = clamp(+cfg.envelopes.amp.curveSamples || 256, 32, 2048);
+      cfg.envelopes.amp.points ??= deepClone(DEFAULT_CONFIG.envelopes.amp.points);
+      cfg.envelopes.amp.points = cfg.envelopes.amp.points
+        .map(p=>({x:clamp(+p.x,0,1), y:clamp(+p.y,0,1)}))
+        .sort((a,b)=>a.x-b.x);
+      if (cfg.envelopes.amp.points.length >= 2){
+        cfg.envelopes.amp.points[0].x = 0;
+        cfg.envelopes.amp.points[cfg.envelopes.amp.points.length-1].x = 1;
+        cfg.envelopes.amp.points[0].y = clamp(cfg.envelopes.amp.points[0].y, 0, 1);
+        cfg.envelopes.amp.points[cfg.envelopes.amp.points.length-1].y = 0; // typical one-shot
+      }
+
+      cfg.envelopes.filter ??= {};
+      cfg.envelopes.filter.curveSamples = clamp(+cfg.envelopes.filter.curveSamples || 256, 32, 2048);
+      cfg.envelopes.filter.points ??= deepClone(DEFAULT_CONFIG.envelopes.filter.points);
+      cfg.envelopes.filter.points = cfg.envelopes.filter.points
+        .map(p=>({x:clamp(+p.x,0,1), y:clamp(+p.y,0,1)}))
+        .sort((a,b)=>a.x-b.x);
+      if (cfg.envelopes.filter.points.length >= 2){
+        cfg.envelopes.filter.points[0].x = 0;
+        cfg.envelopes.filter.points[cfg.envelopes.filter.points.length-1].x = 1;
+      }
+
+      cfg.filter ??= {};
+      cfg.filter.type = (["lowpass","highpass","bandpass","notch"].includes(cfg.filter.type) ? cfg.filter.type : "lowpass");
+      cfg.filter.minHz = clamp(+cfg.filter.minHz ?? 80, 10, 24000);
+      cfg.filter.maxHz = clamp(+cfg.filter.maxHz ?? 12000, 10, 24000);
+      if (cfg.filter.maxHz <= cfg.filter.minHz) cfg.filter.maxHz = cfg.filter.minHz + 100;
+      cfg.filter.Q = clamp(+cfg.filter.Q ?? 0.9, 0.0001, 24);
+
+      cfg.mod ??= {};
+      cfg.mod.lfo1 ??= deepClone(DEFAULT_CONFIG.mod.lfo1);
+      cfg.mod.lfo2 ??= deepClone(DEFAULT_CONFIG.mod.lfo2);
+      cfg.mod.lfo3 ??= deepClone(DEFAULT_CONFIG.mod.lfo3);
+
+      const normLFO = (lfo, allowLfo1Rate=false) => {
+        lfo.shape = (["sine","triangle","square","sawtooth"].includes(lfo.shape) ? lfo.shape : "sine");
+        lfo.rateHz = clamp(+lfo.rateHz || 1, 0.01, 200);
+        lfo.depth ??= {};
+        lfo.depth.pitch = clamp(+lfo.depth.pitch || 0, 0, 0.2);
+        lfo.depth.filter = clamp(+lfo.depth.filter || 0, 0, 2);
+        lfo.depth.amp = clamp(+lfo.depth.amp || 0, 0, 2);
+        if (allowLfo1Rate){
+          lfo.depth.lfo1Rate = clamp(+lfo.depth.lfo1Rate || 0, 0, 200);
+        }
+        return lfo;
+      };
+      cfg.mod.lfo1 = normLFO(cfg.mod.lfo1, false);
+      cfg.mod.lfo2 = normLFO(cfg.mod.lfo2, false);
+      cfg.mod.lfo3.shape = (["sine","triangle","square","sawtooth"].includes(cfg.mod.lfo3.shape) ? cfg.mod.lfo3.shape : "sine");
+      cfg.mod.lfo3.rateHz = clamp(+cfg.mod.lfo3.rateHz || 8, 0.01, 300);
+      cfg.mod.lfo3.depth ??= {};
+      cfg.mod.lfo3.depth.lfo1Rate = clamp(+cfg.mod.lfo3.depth.lfo1Rate || 0, 0, 200);
+
+      return cfg;
+    }
+
+    class SynthEngine {
+      constructor(ctx){
+        this.ctx = ctx;
+        this.master = ctx.createGain();
+        this.master.gain.value = 0.9;
+        this.master.connect(ctx.destination);
+        this.voice = null;
+      }
+
+      stop(){
+        if (!this.voice) return;
+        const v = this.voice;
+        this.voice = null;
+        try{
+          const t = this.ctx.currentTime;
+          if (v.masterGain){
+            v.masterGain.gain.cancelScheduledValues(t);
+            v.masterGain.gain.setTargetAtTime(0.0001, t, 0.01);
+          }
+          if (v.sources){
+            for (const s of v.sources){
+              try{ s.stop(t + 0.05); }catch{}
+            }
+          }
+          if (v.lfos){
+            for (const o of v.lfos){
+              try{ o.stop(t + 0.05); }catch{}
+            }
+          }
+        } catch {}
+      }
+
+      play(cfgRaw, when=0){
+        const cfg = normalizeConfig(cfgRaw);
+        const val = validateConfig(cfg);
+        if (!val.ok) throw new Error("Invalid config: " + val.errors.join(" | "));
+
+        this.stop();
+        const ctx = this.ctx;
+        const t0 = Math.max(ctx.currentTime, when || 0);
+        const dur = cfg.engine.duration;
+
+        // master gain per voice (so stop() can fade)
+        const voiceGain = ctx.createGain();
+        voiceGain.gain.value = cfg.engine.masterGain;
+        voiceGain.connect(this.master);
+
+        // shared filter
+        const biq = ctx.createBiquadFilter();
+        biq.type = cfg.filter.type;
+        biq.Q.value = cfg.filter.Q;
+        biq.frequency.value = cfg.filter.maxHz; // will be scheduled
+        biq.connect(voiceGain);
+
+        // mix bus into filter
+        const mixBus = ctx.createGain();
+        mixBus.gain.value = 1;
+        mixBus.connect(biq);
+
+        // AMP envelope on a gain after filter (for clean one-shot)
+        const ampGain = ctx.createGain();
+        ampGain.gain.value = 0;
+        // filter -> amp -> voice
+        biq.disconnect();
+        biq.connect(ampGain);
+        ampGain.connect(voiceGain);
+
+        // Build waveform buffer for tone layer (single-cycle loop)
+        const waveSamples = Math.floor(cfg.layers.tone.waveform.samples);
+        const waveEditorSamples = splineToArray(cfg.layers.tone.waveform.points, waveSamples, -1, 1, true);
+        const waveBuf = ctx.createBuffer(1, waveSamples, ctx.sampleRate);
+        waveBuf.getChannelData(0).set(waveEditorSamples);
+
+        // Tone layer
+        const toneSrc = ctx.createBufferSource();
+        toneSrc.buffer = waveBuf;
+        toneSrc.loop = true;
+        toneSrc.loopStart = 0;
+        toneSrc.loopEnd = waveSamples / ctx.sampleRate;
+
+        const toneGain = ctx.createGain();
+        toneGain.gain.value = cfg.layers.tone.gain;
+
+        // Detune by playbackRate ratio
+        const detuneRatio = Math.pow(2, (cfg.layers.tone.detuneCents || 0) / 1200);
+        toneSrc.playbackRate.value = (cfg.engine.baseHz / 440) * detuneRatio; // base mapping
+        // We'll treat waveform cycle as 440Hz when playbackRate=1 is arbitrary.
+        // For consistent pitch, instead: playbackRate = baseHz / (sr / waveSamples)
+        const waveFundHz = ctx.sampleRate / waveSamples;
+        toneSrc.playbackRate.value = (cfg.engine.baseHz / waveFundHz) * detuneRatio;
+
+        toneSrc.connect(toneGain);
+        toneGain.connect(mixBus);
+
+        // Sub layer (sine oscillator)
+        const subOsc = ctx.createOscillator();
+        subOsc.type = "sine";
+        const subGain = ctx.createGain();
+        subGain.gain.value = cfg.layers.sub.gain;
+        const subHz = cfg.engine.baseHz * Math.pow(2, cfg.layers.sub.octave || -1);
+        subOsc.frequency.value = subHz;
+        subOsc.connect(subGain);
+        subGain.connect(mixBus);
+
+        // Noise layer
+        const noiseBuf = genNoiseBuffer(ctx, Math.max(0.25, dur), cfg.layers.noise.color);
+        const noiseSrc = ctx.createBufferSource();
+        noiseSrc.buffer = noiseBuf;
+        noiseSrc.loop = true;
+
+        const noiseHP = ctx.createBiquadFilter();
+        noiseHP.type = "highpass";
+        noiseHP.frequency.value = cfg.layers.noise.hpHz;
+
+        const noiseLP = ctx.createBiquadFilter();
+        noiseLP.type = "lowpass";
+        noiseLP.frequency.value = cfg.layers.noise.lpHz;
+
+        const noiseGain = ctx.createGain();
+        noiseGain.gain.value = cfg.layers.noise.gain;
+
+        noiseSrc.connect(noiseHP);
+        noiseHP.connect(noiseLP);
+        noiseLP.connect(noiseGain);
+        noiseGain.connect(mixBus);
+
+        // Schedule envelopes (amp + filter)
+        // Amp: gain curve applied to ampGain.gain
+        const ampCurve = splineToArray(cfg.envelopes.amp.points, cfg.envelopes.amp.curveSamples, 0, 1, false);
+        ampGain.gain.cancelScheduledValues(t0);
+        ampGain.gain.setValueAtTime(0, t0);
+        ampGain.gain.setValueCurveAtTime(ampCurve, t0, dur);
+
+        // Filter: schedule biq.frequency along envelope mapped to Hz
+        const filtNorm = splineToPoints(cfg.envelopes.filter.points, cfg.envelopes.filter.curveSamples, 0, 1);
+        const filtHz = new Float32Array(filtNorm.length);
+        for (let i=0;i<filtNorm.length;i++){
+          filtHz[i] = normToHz(filtNorm[i].y, cfg.filter.minHz, cfg.filter.maxHz);
+        }
+        biq.frequency.cancelScheduledValues(t0);
+        biq.frequency.setValueAtTime(filtHz[0], t0);
+        biq.frequency.setValueCurveAtTime(filtHz, t0, dur);
+
+        // MODULATION: LFO1, LFO2 → pitch/filter/amp. LFO3 → LFO1 rate.
+        const lfos = [];
+
+        // helper: create LFO oscillator + gain, connect to target AudioParam
+        const makeLFO = (lfoCfg, connections) => {
+          const o = ctx.createOscillator();
+          o.type = lfoCfg.shape;
+          o.frequency.value = lfoCfg.rateHz;
+
+          // One gain per destination (so we can scale differently)
+          const gains = [];
+          for (const con of connections){
+            const g = ctx.createGain();
+            g.gain.value = con.depth;
+            o.connect(g);
+            g.connect(con.param);
+            gains.push(g);
+          }
+          lfos.push(o);
+          return { osc:o, gains };
+        };
+
+        // Pitch depth is treated as ratio on playbackRate (small). We do this by modulating playbackRate directly.
+        // A sine LFO into playbackRate is additive; to behave like ratio, keep depths small (0..0.08).
+        // We'll map pitch depth into absolute playbackRate offset = baseRate * depth.
+        const baseToneRate = toneSrc.playbackRate.value;
+        const baseSubHz = subOsc.frequency.value;
+
+        // Use ConstantSource to provide stable scaling into AudioParams (optional).
+        // But direct oscillator->gain->AudioParam is fine.
+
+        // LFO1
+        makeLFO(cfg.mod.lfo1, [
+          { param: toneSrc.playbackRate, depth: baseToneRate * (cfg.mod.lfo1.depth.pitch || 0) },
+          { param: biq.frequency,        depth: (cfg.filter.maxHz - cfg.filter.minHz) * (cfg.mod.lfo1.depth.filter || 0) },
+          { param: ampGain.gain,         depth: (cfg.mod.lfo1.depth.amp || 0) }
+        ]);
+
+        // LFO2
+        makeLFO(cfg.mod.lfo2, [
+          { param: toneSrc.playbackRate, depth: baseToneRate * (cfg.mod.lfo2.depth.pitch || 0) },
+          { param: biq.frequency,        depth: (cfg.filter.maxHz - cfg.filter.minHz) * (cfg.mod.lfo2.depth.filter || 0) },
+          { param: ampGain.gain,         depth: (cfg.mod.lfo2.depth.amp || 0) }
+        ]);
+
+        // LFO3 -> LFO1 rate (nested modulation)
+        // Connect to lfo1.osc.frequency (AudioParam)
+        // Depth in Hz.
+        const lfo3Osc = ctx.createOscillator();
+        lfo3Osc.type = cfg.mod.lfo3.shape;
+        lfo3Osc.frequency.value = cfg.mod.lfo3.rateHz;
+        const lfo3Gain = ctx.createGain();
+        lfo3Gain.gain.value = cfg.mod.lfo3.depth.lfo1Rate || 0;
+
+        // lfo1 is first oscillator in lfos array (we created LFO1 then LFO2). Grab it:
+        const lfo1Osc = lfos[0];
+        lfo3Osc.connect(lfo3Gain);
+        lfo3Gain.connect(lfo1Osc.frequency);
+        lfos.push(lfo3Osc);
+
+        // Start/Stop scheduling
+        toneSrc.start(t0);
+        subOsc.start(t0);
+        noiseSrc.start(t0);
+
+        for (const o of lfos) o.start(t0);
+
+        // stop after tail
+        const tail = 0.06;
+        const tStop = t0 + dur + tail;
+        toneSrc.stop(tStop);
+        subOsc.stop(tStop);
+        noiseSrc.stop(tStop);
+        for (const o of lfos) o.stop(tStop);
+
+        this.voice = {
+          masterGain: voiceGain,
+          sources: [toneSrc, noiseSrc, subOsc],
+          lfos,
+          nodes: [mixBus, biq, ampGain, toneGain, subGain, noiseHP, noiseLP, noiseGain, voiceGain]
+        };
+
+        return { t0, tStop };
+      }
+    }
+
+    /**
+     * Convert spline points -> Float32Array sampled values.
+     * @param {Array<{x:number,y:number}>} points
+     * @param {number} N
+     * @param {number} yMin
+     * @param {number} yMax
+     * @param {boolean} linkEndpointsY
+     */
+    function splineToArray(points, N, yMin, yMax, linkEndpointsY=false){
+      // We'll reuse a temporary SplineEditor-like sampler (Catmull-Rom)
+      const pts = (points || []).map(p=>({x:clamp(+p.x,0,1), y:+p.y})).sort((a,b)=>a.x-b.x);
+      if (pts.length < 2){
+        const out = new Float32Array(N);
+        out.fill(0);
+        return out;
+      }
+      if (linkEndpointsY && pts.length >= 2){
+        pts[0].x = 0;
+        pts[pts.length-1].x = 1;
+        pts[pts.length-1].y = pts[0].y;
+      }
+      // sample
+      const out = new Float32Array(N);
+      for (let i=0;i<N;i++){
+        const x = (N === 1) ? 0 : i/(N-1);
+
+        let j=0;
+        while (j < pts.length-2 && pts[j+1].x < x) j++;
+
+        const p1 = pts[j];
+        const p2 = pts[j+1];
+        const p0 = pts[Math.max(0, j-1)];
+        const p3 = pts[Math.min(pts.length-1, j+2)];
+
+        const denom = Math.max(1e-9, (p2.x - p1.x));
+        const t = clamp((x - p1.x)/denom, 0, 1);
+
+        const y = catmullRom(p0.y,p1.y,p2.y,p3.y,t);
+        out[i] = clamp(y, yMin, yMax);
+      }
+      return out;
+    }
+
+    function splineToPoints(points, N, yMin, yMax){
+      const arr = splineToArray(points, N, yMin, yMax, false);
+      const out = [];
+      for (let i=0;i<N;i++){
+        out.push({ x: (N===1?0:i/(N-1)), y: arr[i] });
+      }
+      return out;
+    }
+
+    function catmullRom(y0,y1,y2,y3,t){
+      const t2 = t*t;
+      const t3 = t2*t;
+      return 0.5 * (
+        (2*y1) +
+        (-y0 + y2) * t +
+        (2*y0 - 5*y1 + 4*y2 - y3) * t2 +
+        (-y0 + 3*y1 - 3*y2 + y3) * t3
+      );
+    }
+
+    /***********************************************************************
+     * UI State + Binding
+     **********************************************************************/
+    const ui = {
+      btnEnable: document.getElementById("btnEnable"),
+      btnPlay: document.getElementById("btnPlay"),
+      btnStop: document.getElementById("btnStop"),
+      btnRandom: document.getElementById("btnRandom"),
+
+      dotAudio: document.getElementById("dotAudio"),
+      dotCfg: document.getElementById("dotCfg"),
+      dotVoice: document.getElementById("dotVoice"),
+      audioState: document.getElementById("audioState"),
+      cfgState: document.getElementById("cfgState"),
+      voiceState: document.getElementById("voiceState"),
+
+      presetName: document.getElementById("presetName"),
+      duration: document.getElementById("duration"),
+      baseHz: document.getElementById("baseHz"),
+      masterGain: document.getElementById("masterGain"),
+
+      toneGain: document.getElementById("toneGain"),
+      toneDetune: document.getElementById("toneDetune"),
+      subGain: document.getElementById("subGain"),
+      subOct: document.getElementById("subOct"),
+
+      noiseGain: document.getElementById("noiseGain"),
+      noiseColor: document.getElementById("noiseColor"),
+      noiseHP: document.getElementById("noiseHP"),
+      noiseLP: document.getElementById("noiseLP"),
+
+      filterType: document.getElementById("filterType"),
+      filterQ: document.getElementById("filterQ"),
+      filterMin: document.getElementById("filterMin"),
+      filterMax: document.getElementById("filterMax"),
+
+      lfo1Shape: document.getElementById("lfo1Shape"),
+      lfo1Rate: document.getElementById("lfo1Rate"),
+      lfo1Pitch: document.getElementById("lfo1Pitch"),
+      lfo1Filter: document.getElementById("lfo1Filter"),
+      lfo1Amp: document.getElementById("lfo1Amp"),
+
+      lfo2Shape: document.getElementById("lfo2Shape"),
+      lfo2Rate: document.getElementById("lfo2Rate"),
+      lfo2Pitch: document.getElementById("lfo2Pitch"),
+      lfo2Filter: document.getElementById("lfo2Filter"),
+      lfo2Amp: document.getElementById("lfo2Amp"),
+
+      lfo3Shape: document.getElementById("lfo3Shape"),
+      lfo3Rate: document.getElementById("lfo3Rate"),
+      lfo3ToLfo1: document.getElementById("lfo3ToLfo1"),
+
+      jsonOut: document.getElementById("jsonOut"),
+      btnCopy: document.getElementById("btnCopy"),
+      btnDownload: document.getElementById("btnDownload"),
+      jsonFile: document.getElementById("jsonFile"),
+      btnLoadText: document.getElementById("btnLoadText"),
+
+      waveCanvas: document.getElementById("waveCanvas"),
+      ampCanvas: document.getElementById("ampCanvas"),
+      filtCanvas: document.getElementById("filtCanvas")
+    };
+
+    let state = normalizeConfig(DEFAULT_CONFIG);
+
+    // Editors
+    const waveEditor = new SplineEditor(ui.waveCanvas, {
+      yMin: -1, yMax: 1,
+      yClampMin: -1, yClampMax: 1,
+      gridYTicks: 4, gridXTicks: 8,
+      linkEndpointsY: true,
+      lockEdgeX: true,
+      onChange: (pts) => {
+        state.layers.tone.waveform.points = pts.map(p=>({x:p.x, y:clamp(p.y,-1,1)}));
+        // enforce seamless
+        const arr = state.layers.tone.waveform.points;
+        if (arr.length >= 2){
+          arr[0].x = 0; arr[arr.length-1].x = 1;
+          arr[arr.length-1].y = arr[0].y;
+        }
+        syncUIToJSON();
+      }
+    });
+
+    const ampEditor = new SplineEditor(ui.ampCanvas, {
+      yMin: 0, yMax: 1,
+      yClampMin: 0, yClampMax: 1,
+      gridYTicks: 4, gridXTicks: 8,
+      linkEndpointsY: false,
+      lockEdgeX: true,
+      onChange: (pts) => {
+        state.envelopes.amp.points = pts.map(p=>({x:p.x, y:clamp(p.y,0,1)}));
+        const arr = state.envelopes.amp.points;
+        if (arr.length >= 2){
+          arr[0].x = 0; arr[arr.length-1].x = 1;
+          arr[arr.length-1].y = 0;
+        }
+        syncUIToJSON();
+      }
+    });
+
+    const filtEditor = new SplineEditor(ui.filtCanvas, {
+      yMin: 0, yMax: 1,
+      yClampMin: 0, yClampMax: 1,
+      gridYTicks: 4, gridXTicks: 8,
+      linkEndpointsY: false,
+      lockEdgeX: true,
+      onChange: (pts) => {
+        state.envelopes.filter.points = pts.map(p=>({x:p.x, y:clamp(p.y,0,1)}));
+        const arr = state.envelopes.filter.points;
+        if (arr.length >= 2){
+          arr[0].x = 0; arr[arr.length-1].x = 1;
+        }
+        syncUIToJSON();
+      }
+    });
+
+    function setStatus({ audio=null, cfg=null, voice=null }){
+      if (audio != null){
+        ui.dotAudio.className = "dot " + (audio === "ok" ? "ok" : (audio === "off" ? "off" : ""));
+        ui.audioState.textContent = audio === "ok" ? "ready" : "locked";
+      }
+      if (cfg != null){
+        ui.dotCfg.className = "dot " + (cfg === "ok" ? "ok" : "");
+        ui.cfgState.textContent = cfg === "ok" ? "ok" : "err";
+      }
+      if (voice != null){
+        ui.dotVoice.className = "dot " + (voice === "ok" ? "ok" : "off");
+        ui.voiceState.textContent = voice === "ok" ? "playing" : "idle";
+      }
+    }
+
+    function syncEditorsFromState(){
+      waveEditor.setPoints(state.layers.tone.waveform.points);
+      ampEditor.setPoints(state.envelopes.amp.points);
+      filtEditor.setPoints(state.envelopes.filter.points);
+    }
+
+    function syncControlsFromState(){
+      ui.presetName.value = state.meta.name || "";
+      ui.duration.value = state.engine.duration;
+      ui.baseHz.value = state.engine.baseHz;
+      ui.masterGain.value = state.engine.masterGain;
+
+      ui.toneGain.value = state.layers.tone.gain;
+      ui.toneDetune.value = state.layers.tone.detuneCents;
+      ui.subGain.value = state.layers.sub.gain;
+      ui.subOct.value = String(state.layers.sub.octave);
+
+      ui.noiseGain.value = state.layers.noise.gain;
+      ui.noiseColor.value = state.layers.noise.color;
+      ui.noiseHP.value = state.layers.noise.hpHz;
+      ui.noiseLP.value = state.layers.noise.lpHz;
+
+      ui.filterType.value = state.filter.type;
+      ui.filterQ.value = state.filter.Q;
+      ui.filterMin.value = state.filter.minHz;
+      ui.filterMax.value = state.filter.maxHz;
+
+      ui.lfo1Shape.value = state.mod.lfo1.shape;
+      ui.lfo1Rate.value = state.mod.lfo1.rateHz;
+      ui.lfo1Pitch.value = state.mod.lfo1.depth.pitch;
+      ui.lfo1Filter.value = state.mod.lfo1.depth.filter;
+      ui.lfo1Amp.value = state.mod.lfo1.depth.amp;
+
+      ui.lfo2Shape.value = state.mod.lfo2.shape;
+      ui.lfo2Rate.value = state.mod.lfo2.rateHz;
+      ui.lfo2Pitch.value = state.mod.lfo2.depth.pitch;
+      ui.lfo2Filter.value = state.mod.lfo2.depth.filter;
+      ui.lfo2Amp.value = state.mod.lfo2.depth.amp;
+
+      ui.lfo3Shape.value = state.mod.lfo3.shape;
+      ui.lfo3Rate.value = state.mod.lfo3.rateHz;
+      ui.lfo3ToLfo1.value = state.mod.lfo3.depth.lfo1Rate;
+    }
+
+    function syncUIToJSON(){
+      state = normalizeConfig(state);
+      const v = validateConfig(state);
+      setStatus({ cfg: v.ok ? "ok" : "err" });
+      ui.jsonOut.value = prettyJSON(state);
+    }
+
+    function applyState(newCfg){
+      state = normalizeConfig(newCfg);
+      syncControlsFromState();
+      syncEditorsFromState();
+      syncUIToJSON();
+    }
+
+    function bindControl(el, getterSetter){
+      const handler = ()=>{
+        getterSetter(el.value);
+        syncUIToJSON();
+      };
+      el.addEventListener("input", handler);
+      el.addEventListener("change", handler);
+    }
+
+    // Bind controls to state
+    bindControl(ui.presetName, v => state.meta.name = String(v || "SplineSFX"));
+    bindControl(ui.duration, v => state.engine.duration = +v);
+    bindControl(ui.baseHz, v => state.engine.baseHz = +v);
+    bindControl(ui.masterGain, v => state.engine.masterGain = +v);
+
+    bindControl(ui.toneGain, v => state.layers.tone.gain = +v);
+    bindControl(ui.toneDetune, v => state.layers.tone.detuneCents = +v);
+    bindControl(ui.subGain, v => state.layers.sub.gain = +v);
+    bindControl(ui.subOct, v => state.layers.sub.octave = +v);
+
+    bindControl(ui.noiseGain, v => state.layers.noise.gain = +v);
+    bindControl(ui.noiseColor, v => state.layers.noise.color = String(v));
+    bindControl(ui.noiseHP, v => state.layers.noise.hpHz = +v);
+    bindControl(ui.noiseLP, v => state.layers.noise.lpHz = +v);
+
+    bindControl(ui.filterType, v => state.filter.type = String(v));
+    bindControl(ui.filterQ, v => state.filter.Q = +v);
+    bindControl(ui.filterMin, v => state.filter.minHz = +v);
+    bindControl(ui.filterMax, v => state.filter.maxHz = +v);
+
+    bindControl(ui.lfo1Shape, v => state.mod.lfo1.shape = String(v));
+    bindControl(ui.lfo1Rate, v => state.mod.lfo1.rateHz = +v);
+    bindControl(ui.lfo1Pitch, v => state.mod.lfo1.depth.pitch = +v);
+    bindControl(ui.lfo1Filter, v => state.mod.lfo1.depth.filter = +v);
+    bindControl(ui.lfo1Amp, v => state.mod.lfo1.depth.amp = +v);
+
+    bindControl(ui.lfo2Shape, v => state.mod.lfo2.shape = String(v));
+    bindControl(ui.lfo2Rate, v => state.mod.lfo2.rateHz = +v);
+    bindControl(ui.lfo2Pitch, v => state.mod.lfo2.depth.pitch = +v);
+    bindControl(ui.lfo2Filter, v => state.mod.lfo2.depth.filter = +v);
+    bindControl(ui.lfo2Amp, v => state.mod.lfo2.depth.amp = +v);
+
+    bindControl(ui.lfo3Shape, v => state.mod.lfo3.shape = String(v));
+    bindControl(ui.lfo3Rate, v => state.mod.lfo3.rateHz = +v);
+    bindControl(ui.lfo3ToLfo1, v => state.mod.lfo3.depth.lfo1Rate = +v);
+
+    // Drag & drop JSON
+    window.addEventListener("dragover", (e)=>{ e.preventDefault(); });
+    window.addEventListener("drop", async (e)=>{
+      e.preventDefault();
+      const file = e.dataTransfer?.files?.[0];
+      if (!file) return;
+      if (!file.name.toLowerCase().endsWith(".json")) return;
+      const text = await file.text();
+      const parsed = safeParseJSON(text);
+      if (!parsed.ok){
+        alert("JSON parse error:\n" + parsed.error);
+        return;
+      }
+      applyState(parsed.value);
+    });
+
+    /***********************************************************************
+     * Randomize (novel SFX)
+     **********************************************************************/
+    function rand(a,b){ return a + Math.random()*(b-a); }
+    function randi(a,b){ return Math.floor(rand(a,b+1)); }
+    function choose(arr){ return arr[randi(0, arr.length-1)]; }
+
+    function randomizeConfig(cfg){
+      const out = normalizeConfig(deepClone(cfg));
+      out.meta.name = "RandSFX_" + Math.random().toString(16).slice(2,6);
+      out.meta.created = nowISO();
+
+      out.engine.duration = clamp(rand(0.18, 2.2), 0.05, 10);
+      out.engine.baseHz = clamp(Math.pow(2, rand(Math.log2(60), Math.log2(720))), 20, 2000);
+      out.engine.masterGain = clamp(rand(0.55, 0.95), 0, 1);
+
+      out.layers.tone.gain = clamp(rand(0.55, 1.0), 0, 1);
+      out.layers.tone.detuneCents = randi(-40, 40);
+      out.layers.sub.gain = clamp(rand(0.0, 0.5), 0, 1);
+      out.layers.sub.octave = choose([-3,-2,-1,0]);
+
+      out.layers.noise.gain = clamp(rand(0.0, 0.35), 0, 1);
+      out.layers.noise.color = choose(["white","pink","brown"]);
+      out.layers.noise.hpHz = clamp(Math.pow(2, rand(Math.log2(0.0+1), Math.log2(600+1))) - 1, 0, 1200);
+      out.layers.noise.lpHz = clamp(Math.pow(2, rand(Math.log2(2500), Math.log2(18000))), 200, 24000);
+      if (out.layers.noise.lpHz < out.layers.noise.hpHz + 50) out.layers.noise.lpHz = out.layers.noise.hpHz + 200;
+
+      out.filter.type = choose(["lowpass","highpass","bandpass","notch"]);
+      out.filter.minHz = clamp(Math.pow(2, rand(Math.log2(40), Math.log2(700))), 10, 24000);
+      out.filter.maxHz = clamp(Math.pow(2, rand(Math.log2(1200), Math.log2(20000))), 20, 24000);
+      if (out.filter.maxHz <= out.filter.minHz + 50) out.filter.maxHz = out.filter.minHz + 200;
+      out.filter.Q = clamp(rand(0.2, 12.0), 0.0001, 24);
+
+      // Random splines:
+      // Waveform: few control points with endpoints linked
+      const waveN = randi(4, 8);
+      const wavePts = [];
+      for (let i=0;i<waveN;i++){
+        const x = (i/(waveN-1));
+        const y = (i===0 || i===waveN-1) ? rand(-0.2, 0.2) : rand(-1, 1);
+        wavePts.push({x, y});
+      }
+      wavePts[0].x = 0;
+      wavePts[wavePts.length-1].x = 1;
+      wavePts[wavePts.length-1].y = wavePts[0].y;
+      out.layers.tone.waveform.points = wavePts.map(p=>({x:p.x, y:clamp(p.y,-1,1)}));
+
+      // Amp env: classic one-shot with random decay shapes
+      const ampPts = [
+        {x:0, y:0},
+        {x:clamp(rand(0.01, 0.12), 0.01, 0.2), y:1},
+        {x:clamp(rand(0.12, 0.55), 0.08, 0.85), y:clamp(rand(0.15, 0.85),0,1)},
+        {x:clamp(rand(0.55, 0.95), 0.2, 0.99), y:clamp(rand(0.0, 0.45),0,1)},
+        {x:1, y:0},
+      ].sort((a,b)=>a.x-b.x);
+      ampPts[0].x=0; ampPts[ampPts.length-1].x=1; ampPts[ampPts.length-1].y=0;
+      out.envelopes.amp.points = ampPts.map(p=>({x:p.x, y:clamp(p.y,0,1)}));
+
+      // Filter env: random “bite” then settle
+      const filtPts = [
+        {x:0, y:clamp(rand(0.0, 0.4),0,1)},
+        {x:clamp(rand(0.05, 0.22),0.02,0.5), y:clamp(rand(0.55, 1.0),0,1)},
+        {x:clamp(rand(0.25, 0.7),0.1,0.95), y:clamp(rand(0.05, 0.8),0,1)},
+        {x:1, y:clamp(rand(0.0, 0.5),0,1)},
+      ].sort((a,b)=>a.x-b.x);
+      filtPts[0].x=0; filtPts[filtPts.length-1].x=1;
+      out.envelopes.filter.points = filtPts.map(p=>({x:p.x, y:clamp(p.y,0,1)}));
+
+      // LFOs
+      out.mod.lfo1.shape = choose(["sine","triangle","square","sawtooth"]);
+      out.mod.lfo1.rateHz = rand(2, 12);
+      out.mod.lfo1.depth.pitch = rand(0, 0.03);
+      out.mod.lfo1.depth.filter = rand(0, 0.35);
+      out.mod.lfo1.depth.amp = rand(0, 0.12);
+
+      out.mod.lfo2.shape = choose(["sine","triangle"]);
+      out.mod.lfo2.rateHz = rand(0.25, 3);
+      out.mod.lfo2.depth.pitch = rand(0, 0.012);
+      out.mod.lfo2.depth.filter = rand(0, 0.18);
+      out.mod.lfo2.depth.amp = rand(0, 0.08);
+
+      out.mod.lfo3.shape = choose(["sine","triangle"]);
+      out.mod.lfo3.rateHz = rand(6, 20);
+      out.mod.lfo3.depth.lfo1Rate = rand(0, 8);
+
+      return out;
+    }
+
+    /***********************************************************************
+     * Export/Import helpers
+     **********************************************************************/
+    function downloadJSON(obj, filename="sfx_preset.json"){
+      const blob = new Blob([prettyJSON(obj)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    }
+
+    async function copyToClipboard(text){
+      try{
+        await navigator.clipboard.writeText(text);
+        return true;
+      }catch{
+        // fallback
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        try{ document.execCommand("copy"); ta.remove(); return true; }catch{ ta.remove(); return false; }
+      }
+    }
+
+    /***********************************************************************
+     * SFXSynth API (global)
+     **********************************************************************/
+    let audioCtx = null;
+    let engine = null;
+
+    function init({ audioContext } = {}){
+      audioCtx = audioContext || audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      engine = new SynthEngine(audioCtx);
+      return api;
+    }
+
+    function play(cfgOverride=null, when=null){
+      if (!audioCtx || !engine) init();
+      const merged = cfgOverride ? mergeConfig(state, cfgOverride) : state;
+      const res = engine.play(merged, when || 0);
+      return res;
+    }
+
+    function stop(){
+      engine?.stop();
+    }
+
+    function exportConfig(){
+      return normalizeConfig(state);
+    }
+
+    function loadConfig(cfgObj){
+      applyState(cfgObj);
+    }
+
+    function mergeConfig(baseCfg, overrideCfg){
+      // shallow-ish merge for common use; override replaces objects recursively
+      const out = deepClone(baseCfg);
+      const merge = (dst, src)=>{
+        for (const k of Object.keys(src || {})){
+          const sv = src[k];
+          if (sv && typeof sv === "object" && !Array.isArray(sv)){
+            dst[k] = dst[k] && typeof dst[k] === "object" ? dst[k] : {};
+            merge(dst[k], sv);
+          } else {
+            dst[k] = sv;
+          }
+        }
+      };
+      merge(out, overrideCfg);
+      return out;
+    }
+
+    function randomize(){
+      applyState(randomizeConfig(state));
+    }
+
+    const api = {
+      init,
+      play,
+      stop,
+      loadConfig,
+      exportConfig,
+      randomize,
+      validate: validateConfig
+    };
+
+    // expose global
+    window.SFXSynth = api;
+
+    /***********************************************************************
+     * UI Wiring for audio + JSON tools
+     **********************************************************************/
+    function setAudioReady(isReady){
+      ui.btnPlay.disabled = !isReady;
+      ui.btnStop.disabled = !isReady;
+      setStatus({ audio: isReady ? "ok" : "off" });
+    }
+
+    ui.btnEnable.addEventListener("click", async ()=>{
+      try{
+        if (!audioCtx) init();
+        if (audioCtx.state !== "running") await audioCtx.resume();
+        setAudioReady(true);
+      }catch(e){
+        alert("Audio init failed:\n" + String(e?.message || e));
+      }
+    });
+
+    ui.btnPlay.addEventListener("click", async ()=>{
+      try{
+        if (!audioCtx) init();
+        if (audioCtx.state !== "running") await audioCtx.resume();
+        setStatus({ voice: "ok" });
+        play();
+        // auto-return to idle after duration
+        const durMs = Math.max(60, (state.engine.duration + 0.12) * 1000);
+        setTimeout(()=> setStatus({ voice: "off" }), durMs);
+      }catch(e){
+        setStatus({ voice: "off" });
+        alert("Play failed:\n" + String(e?.message || e));
+      }
+    });
+
+    ui.btnStop.addEventListener("click", ()=>{
+      stop();
+      setStatus({ voice: "off" });
+    });
+
+    ui.btnRandom.addEventListener("click", ()=>{
+      randomize();
+    });
+
+    ui.btnCopy.addEventListener("click", async ()=>{
+      const ok = await copyToClipboard(ui.jsonOut.value);
+      ui.btnCopy.textContent = ok ? "Copied!" : "Copy failed";
+      setTimeout(()=> ui.btnCopy.textContent = "Copy JSON", 900);
+    });
+
+    ui.btnDownload.addEventListener("click", ()=>{
+      const cfg = exportConfig();
+      const safeName = (cfg.meta?.name || "sfx_preset").replace(/[^a-z0-9_\-]+/gi, "_");
+      downloadJSON(cfg, safeName + ".json");
+    });
+
+    ui.jsonFile.addEventListener("change", async ()=>{
+      const file = ui.jsonFile.files?.[0];
+      if (!file) return;
+      const text = await file.text();
+      const parsed = safeParseJSON(text);
+      if (!parsed.ok){
+        alert("JSON parse error:\n" + parsed.error);
+        return;
+      }
+      applyState(parsed.value);
+      ui.jsonFile.value = "";
+    });
+
+    ui.btnLoadText.addEventListener("click", ()=>{
+      const parsed = safeParseJSON(ui.jsonOut.value);
+      if (!parsed.ok){
+        alert("JSON parse error:\n" + parsed.error);
+        return;
+      }
+      applyState(parsed.value);
+    });
+
+    // initial render
+    applyState(state);
+    setStatus({ audio: "off", cfg: "ok", voice: "off" });
+
+  </script>
+</body>
+</html>
